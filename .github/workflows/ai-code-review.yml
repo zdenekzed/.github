@@ -55,6 +55,16 @@ on:
         type: string
         required: false
         default: "HIGH"
+      incremental:
+        description: "Review only PR files changed since the last complete bot review on synchronize events"
+        type: boolean
+        required: false
+        default: true
+      skip_drafts:
+        description: "Skip automatic pull_request reviews while a PR is marked as draft (/review still works)"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -69,11 +79,14 @@ jobs:
       run: ${{ steps.decide.outputs.run }}
       pr: ${{ steps.decide.outputs.pr }}
       reason: ${{ steps.decide.outputs.reason }}
+      force_full: ${{ steps.decide.outputs.force_full }}
     steps:
       - id: decide
         env:
           EVENT: ${{ github.event_name }}
           IS_PR_COMMENT: ${{ github.event.issue.pull_request != null }}
+          IS_DRAFT: ${{ github.event.pull_request.draft == true }}
+          SKIP_DRAFTS: ${{ inputs.skip_drafts }}
           COMMENT_BODY: ${{ github.event.comment.body }}
           ASSOCIATION: ${{ github.event.comment.author_association }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -85,12 +98,14 @@ jobs:
           WIF_SERVICE_ACCOUNT: ${{ inputs.wif_service_account }}
         run: |
           set -euo pipefail
-          run=false; pr=""; reason=""
+          run=false; pr=""; reason=""; force_full=false
 
           if [ "$EVENT" = "pull_request" ]; then
             pr="$PR_NUMBER"
             if [ -z "$HEAD_REPO" ] || [ -z "$BASE_REPO" ] || [ "$HEAD_REPO" != "$BASE_REPO" ]; then
               reason="fork pull request (${HEAD_REPO:-unknown} -> ${BASE_REPO:-unknown}): no identity federation is available, so no review was posted"
+            elif [ "$SKIP_DRAFTS" = "true" ] && [ "$IS_DRAFT" = "true" ]; then
+              reason="pull request #$pr is a draft (mark Ready for review or comment /review to run)"
             else
               run=true
             fi
@@ -104,6 +119,7 @@ jobs:
               reason="commenter association '$ASSOCIATION' does not have write access; re-run refused"
             else
               run=true
+              force_full=true
             fi
           else
             reason="unsupported trigger event '$EVENT'"
@@ -121,11 +137,12 @@ jobs:
             fi
           fi
 
-          echo "run=$run"       >> "$GITHUB_OUTPUT"
-          echo "pr=$pr"         >> "$GITHUB_OUTPUT"
-          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          echo "run=$run"               >> "$GITHUB_OUTPUT"
+          echo "pr=$pr"                 >> "$GITHUB_OUTPUT"
+          echo "reason=$reason"         >> "$GITHUB_OUTPUT"
+          echo "force_full=$force_full" >> "$GITHUB_OUTPUT"
           if [ "$run" = "true" ]; then
-            echo "::notice::Running AI code review for PR #$pr"
+            echo "::notice::Running AI code review for PR #$pr (force_full=$force_full)"
           else
             echo "::notice::Skipped AI code review: $reason"
           fi
@@ -179,6 +196,8 @@ jobs:
           REVIEW_JUDGE_MODEL: ${{ inputs.judge_model }}
           REVIEW_PASS_THINKING: ${{ inputs.pass_thinking_level }}
           REVIEW_JUDGE_THINKING: ${{ inputs.judge_thinking_level }}
+          REVIEW_INCREMENTAL: ${{ inputs.incremental }}
+          REVIEW_FORCE_FULL: ${{ needs.gate.outputs.force_full }}
         run: |
           "${RUNNER_TEMP}/agy-review-venv/bin/python" "${RUNNER_TEMP}/central-reviewer/scripts/run_review.py"
 
