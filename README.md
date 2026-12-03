@@ -11,8 +11,9 @@ Provides a reusable pull-request code review workflow backed by [`doitintl/antig
 - **Single source of truth:** `.github/workflows/ai-code-review.yml` is called by thin ~20-line caller workflows in target repositories (and also surfaced in GitHub's *Actions → New workflow* via `workflow-templates/`).
 - **Keyless Vertex AI auth (WIF only):** Refuses `GEMINI_API_KEY` / `GOOGLE_API_KEY`. Uses GCP Workload Identity Federation scoped to `assertion.repository_owner == 'zdenekzed'` (or an explicit allowlist).
 - **Graceful skip before setup:** If a repository does not have `GCP_PROJECT`, `WIF_PROVIDER`, and `WIF_SERVICE_ACCOUNT` set yet, the `gate` job exits cleanly with a notice rather than failing PR checks.
-- **Re-trigger on demand:** Comment `/review` on any PR (restricted to `OWNER`, `MEMBER`, or `COLLABORATOR`).
-- **Two-tier model quality:** Runs the 4 contract audit passes on `gemini-4-hydrogen` (`thinking_level=LOW`) and the final DEFECT vs INTENDED judge on `gemini-4-neon` (`thinking_level=HIGH`) via `scripts/run_review.py` (overridable via `workflow_call` inputs, 30-minute job timeout), with accurate per-stage cost tracking in `review-cost.json`.
+- **Re-trigger on demand:** Comment `/review` on any PR (restricted to `OWNER`, `MEMBER`, or `COLLABORATOR`) to force a full PR review.
+- **Lossless incremental re-review & Draft skipping:** Skips automatic reviews while a PR is in Draft (`skip_drafts: true`; add `ready_for_review` to `pull_request.types` so review runs automatically when marked ready). On `synchronize` pushes after a complete review, reviews only PR files changed since the last reviewed commit SHA (falling back to a full PR review on force-push, incomplete prior runs, or `/review`).
+- **Two-tier model quality:** Runs the 4 contract audit passes on `gemini-4-hydrogen` (`thinking_level=LOW`) with structured verbatim-guard handoff and the final DEFECT vs INTENDED judge on `gemini-4-neon` (`thinking_level=HIGH`) via `scripts/run_review.py` (overridable via `workflow_call` inputs, 30-minute job timeout), with accurate per-stage and per-scope cost tracking in `review-cost.json`.
 - **Isolated runtime:** Installs `antigravity-code-review` (pinned by commit SHA) into `${RUNNER_TEMP}/agy-review-venv` and clones the central runner outside the checked-out workspace, checking out `refs/pull/<PR>/head` so both `pull_request` and `/review` comment runs inspect the PR's head commit.
 
 ### Onboarding a repository
@@ -24,7 +25,7 @@ name: AI code review
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review]
   issue_comment:
     types: [created]
 
