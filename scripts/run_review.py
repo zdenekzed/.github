@@ -31,7 +31,8 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from pathlib import Path
+from fnmatch import fnmatch
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from antigravity_code_review.collect_usage import UsageCollector
@@ -63,6 +64,10 @@ DEFAULT_PASS_MODEL = "gemini-4-hydrogen"
 DEFAULT_JUDGE_MODEL = "gemini-4-neon"
 DEFAULT_PASS_THINKING = "LOW"
 DEFAULT_JUDGE_THINKING = "HIGH"
+DEFAULT_CONTENT_JUDGE_MODEL = "gemini-4-hydrogen"
+DEFAULT_CONTENT_JUDGE_THINKING = "MEDIUM"
+
+CONTENT_ONLY_EXTENSIONS = frozenset({".md", ".markdown", ".mdx", ".txt", ".rst"})
 
 VERTEX_PRICING_SOURCE = "https://cloud.google.com/vertex-ai/generative-ai/pricing"
 RATES_VERIFIED_ON = "2026-11-24"
@@ -71,6 +76,15 @@ _INTRO_ENDS = date(2026, 12, 31)
 REVIEWED_SHA_MARKER_RE = re.compile(r"<!--\s*agy-reviewed-sha:\s*([0-9a-f]{7,40})\s*-->")
 BOT_LOGINS = frozenset({"github-actions[bot]", "github-actions"})
 GITHUB_COMPARE_FILE_LIMIT = 300
+PR_BODY_MAX_CHARS = 2_000
+SUSPECTS_HEADING_RE = re.compile(r"(?im)^#{2,3}\s+SUSPECTS\b[^\n]*$")
+VERIFIED_CLEAN_HEADING_RE = re.compile(r"(?im)^#{2,3}\s+VERIFIED\s+CLEAN\b[^\n]*$")
+ANY_HEADING_RE = re.compile(r"(?m)^#{1,6}\s+\S")
+LINE_CITATION_RE = re.compile(r"[A-Za-z0-9_./-]+:\d+")
+NO_SUSPECTS_ONLY_RE = re.compile(
+    r"^(?:[-*•]\s*)?(?:none\.?|no\s+(?:suspects|issues|defects|findings)(?:\s+(?:found|identified|detected))?\.?|n/a\.?|-)$",
+    re.IGNORECASE,
+)
 TRANSIENT_ERROR_MARKERS = (
     "504",
     "503",
@@ -82,16 +96,35 @@ TRANSIENT_ERROR_MARKERS = (
     "connection reset",
     "temporarily unavailable",
 )
+FATAL_AUTH_BILLING_MARKERS = (
+    "code 403",
+    "http 403",
+    "status code 403",
+    "error 403",
+    "billing account",
+    "outstanding balance",
+    "permission_denied",
+    "unauthenticated",
+    "invalid_grant",
+    "invalid_rapt",
+)
 
 # Structured evidence handoff addenda: preserve 100% recall while avoiding
 # redundant file re-reads on clean, verbatim-quoted guards.
 PASS_EVIDENCE_ADDENDUM = """
 
+AGENT DISCIPLINE:
+- All tools are functional; do not test tools or make exploratory calls. Every
+  tool call must have a clear purpose.
+- Ignore pre-existing issues outside the changed code, linter/formatting
+  nitpicks, and rules explicitly silenced with an inline comment.
+
 STRUCTURED EVIDENCE HANDOFF (for the downstream judge):
-Organise your report into two sections:
+Organise your report into two sections (always include both headings):
 1. `## SUSPECTS` — every potential defect, unhandled path, asymmetry, missing
    guard, or behaviour that looks "probably intended" without an explicit guard
-   in code. Include file, line, and exact mechanism.
+   in code. Include file, line, and exact mechanism. If there are no suspects,
+   write exactly `None.` under `## SUSPECTS`.
 2. `## VERIFIED CLEAN` — files/items you checked and confirmed are handled. For
    EVERY item here, cite `path:start-end` AND quote the exact 1-3 lines of the
    guard, validation, constraint, or test you read that proves it is safe. If
@@ -123,6 +156,9 @@ class StageStats:
     turns: list[TurnUsage]
     tool_calls: int = 0
     compactions: int = 0
+    model_used: str | None = None
+    thinking_used: types.ThinkingLevel | None = None
+    zero_suspects_fastpath: bool = False
 
     def absorb(self, collector: UsageCollector) -> None:
         self.turns.extend(collector.turns)
@@ -369,10 +405,104 @@ def resolve_review_scope(
     )
 
 
+def _normalize_rel_path(path: str) -> str:
+    cleaned = path.strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/")
+
+
+def parse_csv_patterns(raw: str | None) -> tuple[str, ...]:
+    """Parse a comma- or newline-separated list of repo-relative glob patterns."""
+    if not raw or not raw.strip():
+        return ()
+    parts = [_normalize_rel_path(p) for p in re.split(r"[,\n]+", raw)]
+    return tuple(p for p in parts if p)
+
+
+def is_content_only(
+    files: Sequence[dict[str, Any]],
+    extra_globs: Sequence[str] = (),
+) -> bool:
+    """Return True when every changed file is plain docs/markdown (or matches an explicit glob)."""
+    if not files:
+        return False
+    norm_globs = tuple(_normalize_rel_path(pat) for pat in extra_globs if _normalize_rel_path(pat))
+    for entry in files:
+        filename = _normalize_rel_path(entry.get("filename") or "")
+        if not filename:
+            return False
+        suffix = PurePosixPath(filename).suffix.lower()
+        if suffix in CONTENT_ONLY_EXTENSIONS:
+            continue
+        if any(fnmatch(filename, pat) for pat in norm_globs):
+            continue
+        return False
+    return True
+
+
+def format_pr_intent(pr: dict[str, Any]) -> str:
+    """Extract a compact PR title + description block so reviewers know author intent."""
+    title = (pr.get("title") or "").strip()
+    body = (pr.get("body") or "").strip()
+    if len(body) > PR_BODY_MAX_CHARS:
+        body = body[:PR_BODY_MAX_CHARS].rstrip() + "\n...[truncated]"
+    parts: list[str] = []
+    if title:
+        parts.append(f"PR title: {title}")
+    if body:
+        parts.append(f"PR description:\n{body}")
+    return "\n".join(parts)
+
+
+def _extract_markdown_section(text: str, heading_re: re.Pattern[str]) -> str | None:
+    match = heading_re.search(text)
+    if not match:
+        return None
+    rest = text[match.end() :]
+    next_heading = ANY_HEADING_RE.search(rest)
+    section = rest[: next_heading.start()] if next_heading else rest
+    return section.strip()
+
+
+def passes_report_zero_suspects(
+    reports: Sequence[str],
+    *,
+    expected_passes: int,
+    incomplete_passes: Sequence[str] = (),
+) -> bool:
+    """Return True only when every pass completed with empty SUSPECTS and cited VERIFIED CLEAN.
+
+    Conservative guardrail: any missing section, incomplete pass, uncited clean
+    claim, or non-empty SUSPECTS line returns False so the flagship judge runs.
+    """
+    if incomplete_passes or not reports or len(reports) < expected_passes:
+        return False
+    for report in reports:
+        suspects = _extract_markdown_section(report, SUSPECTS_HEADING_RE)
+        clean = _extract_markdown_section(report, VERIFIED_CLEAN_HEADING_RE)
+        if suspects is None or clean is None:
+            return False
+        suspect_lines = [line.strip() for line in suspects.splitlines() if line.strip()]
+        if suspect_lines and not all(NO_SUSPECTS_ONLY_RE.match(line) for line in suspect_lines):
+            return False
+        if not LINE_CITATION_RE.search(clean):
+            return False
+    return True
+
+
+def is_fatal_auth_or_billing_error(exc: BaseException) -> bool:
+    """Return True for non-retryable billing/auth/IAM failures that abort the whole run."""
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    return any(marker in msg for marker in FATAL_AUTH_BILLING_MARKERS)
+
+
 def is_transient_error(exc: BaseException) -> bool:
     """Return True when an exception looks like a retryable transient API/network blip."""
     msg = f"{type(exc).__name__}: {exc}".lower()
     if "max tokens" in msg or "budget" in msg or "invalid_argument" in msg:
+        return False
+    if is_fatal_auth_or_billing_error(exc):
         return False
     return any(marker in msg for marker in TRANSIENT_ERROR_MARKERS)
 
@@ -515,12 +645,18 @@ async def run_two_tier_passes(
     judge_model: str = DEFAULT_JUDGE_MODEL,
     pass_thinking: types.ThinkingLevel | None = types.ThinkingLevel.LOW,
     judge_thinking: types.ThinkingLevel | None = types.ThinkingLevel.HIGH,
+    zero_suspects_judge_model: str | None = None,
+    zero_suspects_judge_thinking: types.ThinkingLevel | None = None,
+    pr_intent: str = "",
     passes: Sequence[tuple[str, str]] = CONTRACT_PASSES,
     judge_retry_delay_s: float = 5.0,
 ) -> tuple[list[dict[str, Any]], list[RunOutcome]]:
     """Run audit passes on pass_model and the ruling judge on judge_model."""
     reports: list[str] = []
     outcomes: list[RunOutcome] = []
+    pass_stats.model_used = pass_model
+    pass_stats.thinking_used = pass_thinking
+    intent_block = f"\n\n{pr_intent}\n" if pr_intent else "\n"
 
     for name, question in passes:
         print(f"[pass] {name} ({pass_model}, thinking={pass_thinking.name if pass_thinking else 'default'})")
@@ -538,13 +674,16 @@ async def run_two_tier_passes(
             thinking_level=pass_thinking,
             max_output_tokens=35_000,
         )
-        prompt = f"{subject}:\n{listing}\n\nYOUR AUDIT QUESTION:\n{question}\n"
+        prompt = f"{subject}:\n{listing}{intent_block}\nYOUR AUDIT QUESTION:\n{question}\n"
         try:
             text, stop = await _run_turn(cfg, prompt, collector)
         except Exception as exc:  # noqa: BLE001 - a failed pass must not drop the others
             pass_stats.absorb(collector)
             print(f"   FAILED: {type(exc).__name__}: {exc}")
             outcomes.append(classify(None, error=f"{type(exc).__name__}: {exc}", stage=name))
+            if is_fatal_auth_or_billing_error(exc):
+                print("   FATAL auth/billing error — aborting remaining audit passes.")
+                break
             continue
 
         pass_stats.absorb(collector)
@@ -557,25 +696,51 @@ async def run_two_tier_passes(
         reports.append(f"### {name}\n{text}")
 
     findings: list[dict[str, Any]] = []
+    active_judge_model = judge_model
+    active_judge_thinking = judge_thinking
+    pass_incomplete = [o.stage or "stage" for o in outcomes if o.incomplete]
+
+    if (
+        reports
+        and zero_suspects_judge_model
+        and passes_report_zero_suspects(
+            reports,
+            expected_passes=len(passes),
+            incomplete_passes=pass_incomplete,
+        )
+    ):
+        active_judge_model = zero_suspects_judge_model
+        active_judge_thinking = zero_suspects_judge_thinking
+        judge_stats.zero_suspects_fastpath = True
+        print(
+            f"[judge] zero suspects across all {len(passes)} passes — "
+            f"using verification judge ({active_judge_model}, "
+            f"thinking={active_judge_thinking.name if active_judge_thinking else 'default'})"
+        )
+
+    judge_stats.model_used = active_judge_model
+    judge_stats.thinking_used = active_judge_thinking
+
     if reports:
-        joined = "AUDIT REPORT:\n\n" + "\n\n".join(reports)[:200_000]
+        prefix = f"{pr_intent}\n\n" if pr_intent else ""
+        joined = f"{prefix}AUDIT REPORT:\n\n" + "\n\n".join(reports)[:200_000]
         max_attempts = 2
         for attempt in range(1, max_attempts + 1):
             suffix = f" (retry {attempt}/{max_attempts})" if attempt > 1 else ""
             print(
-                f"[judge] deciding defects ({judge_model}, "
-                f"thinking={judge_thinking.name if judge_thinking else 'default'}){suffix}"
+                f"[judge] deciding defects ({active_judge_model}, "
+                f"thinking={active_judge_thinking.name if active_judge_thinking else 'default'}){suffix}"
             )
             collector = UsageCollector()
             cfg = build_agent_config(
                 project=project,
                 location=location,
                 workspace=workspace,
-                model_name=judge_model,
+                model_name=active_judge_model,
                 instructions=EVIDENCE_JUDGE_INSTRUCTIONS,
                 patches=patches,
                 hooks=collector.hooks(),
-                thinking_level=judge_thinking,
+                thinking_level=active_judge_thinking,
                 max_output_tokens=45_000,
             )
             try:
@@ -608,6 +773,9 @@ async def review(
     judge_model: str = DEFAULT_JUDGE_MODEL,
     pass_thinking: types.ThinkingLevel | None = types.ThinkingLevel.LOW,
     judge_thinking: types.ThinkingLevel | None = types.ThinkingLevel.HIGH,
+    content_judge_model: str | None = DEFAULT_CONTENT_JUDGE_MODEL,
+    content_judge_thinking: types.ThinkingLevel | None = types.ThinkingLevel.MEDIUM,
+    content_only_extra_globs: Sequence[str] = (),
     incremental: bool = True,
     force_full: bool = False,
 ) -> int:
@@ -640,11 +808,16 @@ async def review(
             print(f"SKIPPED: {skip}. No review posted.")
             return 0
 
+    content_only = bool(content_judge_model) and is_content_only(files, content_only_extra_globs)
+    review_tier = "content_only" if content_only else "code"
+    effective_judge_model = content_judge_model if content_only and content_judge_model else judge_model
+    effective_judge_thinking = content_judge_thinking if content_only else judge_thinking
+
     patches = {f["filename"]: f["patch"] for f in files if f.get("patch")}
     listing = "\n".join(format_file_line(f) for f in files)
     print(
-        f"collected {len(files)} file(s) ({scope.mode}, {scope.total_pr_files} total in PR), "
-        f"diffs for {len(patches)}"
+        f"collected {len(files)} file(s) ({scope.mode}, tier={review_tier}, "
+        f"{scope.total_pr_files} total in PR), diffs for {len(patches)}"
     )
 
     if scope.mode == "incremental" and scope.base_sha:
@@ -661,6 +834,7 @@ async def review(
     os.environ.setdefault("AGY_WORKSPACE", workspace)
     pass_stats = StageStats(turns=[])
     judge_stats = StageStats(turns=[])
+    pr_intent = format_pr_intent(pr)
 
     findings, outcomes = await run_two_tier_passes(
         project=project,
@@ -672,37 +846,75 @@ async def review(
         pass_stats=pass_stats,
         judge_stats=judge_stats,
         pass_model=pass_model,
-        judge_model=judge_model,
+        judge_model=effective_judge_model,
         pass_thinking=pass_thinking,
-        judge_thinking=judge_thinking,
+        judge_thinking=effective_judge_thinking,
+        zero_suspects_judge_model=None if content_only else content_judge_model,
+        zero_suspects_judge_thinking=None if content_only else content_judge_thinking,
+        pr_intent=pr_intent,
+    )
+    actual_judge_model = judge_stats.model_used or effective_judge_model
+    actual_judge_thinking = (
+        judge_stats.thinking_used if judge_stats.model_used is not None else effective_judge_thinking
+    )
+    judge_reason = (
+        "content_only"
+        if content_only
+        else ("zero_suspects" if judge_stats.zero_suspects_fastpath else "code")
     )
     incomplete = [o.stage or "stage" for o in outcomes if o.incomplete]
+    pass_outcomes = [o for o in outcomes if o.stage != "judge"]
+    all_passes_failed = bool(pass_outcomes) and all(o.incomplete for o in pass_outcomes)
+    fatal_reason = next(
+        (
+            o.reason
+            for o in outcomes
+            if o.incomplete
+            and o.reason
+            and any(m in o.reason.lower() for m in FATAL_AUTH_BILLING_MARKERS)
+        ),
+        None,
+    )
+    fatal_abort = bool(fatal_reason) or all_passes_failed
 
     today = datetime.now(tz=UTC).date()
     pass_priced = price_session(pass_stats.turns, pass_model, today, overrides=ALL_RATES)
-    judge_priced = price_session(judge_stats.turns, judge_model, today, overrides=ALL_RATES)
+    judge_priced = price_session(judge_stats.turns, actual_judge_model, today, overrides=ALL_RATES)
     combined = merge_sessions(pass_priced, judge_priced)
 
     total_tool_calls = pass_stats.tool_calls + judge_stats.tool_calls
     total_compactions = pass_stats.compactions + judge_stats.compactions
-    model_label = format_model_label(pass_model, pass_thinking, judge_model, judge_thinking)
+    model_label = format_model_label(
+        pass_model, pass_thinking, actual_judge_model, actual_judge_thinking
+    )
 
     print(cost_line(combined, tool_calls=total_tool_calls))
+
+    stop_reason: str | None = None
+    if fatal_reason:
+        stop_reason = f"fatal auth/billing error — {fatal_reason}"
+    elif incomplete:
+        stop_reason = f"{len(incomplete)} incomplete pass(es): {', '.join(incomplete)}"
 
     body = review_body(
         combined,
         tool_calls=total_tool_calls,
         model=model_label,
         findings=len(findings),
-        stop_reason=f"{len(incomplete)} incomplete pass(es): {', '.join(incomplete)}"
-        if incomplete
-        else None,
+        stop_reason=stop_reason,
     )
+    meta_notes: list[str] = []
     if scope.mode == "incremental" and scope.base_sha:
-        body += (
-            f"\n\n*Scope: incremental re-review (`{scope.base_sha[:7]}..{scope.head_sha[:7]}`, "
-            f"{len(files)} of {scope.total_pr_files} PR files). Comment `/review` for a full PR review.*"
+        meta_notes.append(
+            f"incremental re-review (`{scope.base_sha[:7]}..{scope.head_sha[:7]}`, "
+            f"{len(files)} of {scope.total_pr_files} PR files; comment `/review` for a full PR review)"
         )
+    if content_only:
+        meta_notes.append("content-only tier (docs/markdown judge)")
+    elif judge_stats.zero_suspects_fastpath:
+        meta_notes.append("zero-suspects verification judge (all 4 passes reported no suspects)")
+    if meta_notes:
+        body += "\n\n*Scope: " + " · ".join(meta_notes) + ".*"
     # Only record the reviewed SHA marker when all stages completed cleanly, so
     # an incomplete run never suppresses a full review on the next push.
     if head_sha and not incomplete:
@@ -722,6 +934,8 @@ async def review(
     )
     artifact["scope"] = {
         "mode": scope.mode,
+        "tier": review_tier,
+        "judge_reason": judge_reason,
         "base_sha": scope.base_sha,
         "head_sha": scope.head_sha,
         "files_reviewed": len(files),
@@ -736,8 +950,8 @@ async def review(
             "cost_usd": pass_priced.cost_usd,
         },
         "judge": {
-            "model": judge_model,
-            "thinking_level": judge_thinking.name if judge_thinking else None,
+            "model": actual_judge_model,
+            "thinking_level": actual_judge_thinking.name if actual_judge_thinking else None,
             "turns": judge_priced.turns,
             "tool_calls": judge_stats.tool_calls,
             "cost_usd": judge_priced.cost_usd,
@@ -745,8 +959,14 @@ async def review(
     }
     artifact["findings"] = findings
     artifact["incomplete_passes"] = incomplete
+    if fatal_abort:
+        artifact["fatal_error"] = fatal_reason or "all audit passes failed"
     Path("review-cost.json").write_text(json.dumps(artifact, indent=2), encoding="utf-8")
     print("wrote review-cost.json")
+
+    if fatal_abort:
+        print(f"::error::AI code review failed: {artifact['fatal_error']}")
+        return 1
     return 0
 
 
@@ -772,6 +992,12 @@ def main() -> int:
     judge_model = os.environ.get("REVIEW_JUDGE_MODEL", DEFAULT_JUDGE_MODEL).strip() or DEFAULT_JUDGE_MODEL
     pass_thinking = parse_thinking_level(os.environ.get("REVIEW_PASS_THINKING", DEFAULT_PASS_THINKING))
     judge_thinking = parse_thinking_level(os.environ.get("REVIEW_JUDGE_THINKING", DEFAULT_JUDGE_THINKING))
+    raw_content_model = os.environ.get("REVIEW_CONTENT_JUDGE_MODEL", DEFAULT_CONTENT_JUDGE_MODEL).strip()
+    content_judge_model = None if raw_content_model.lower() in {"", "none", "off"} else raw_content_model
+    content_judge_thinking = parse_thinking_level(
+        os.environ.get("REVIEW_CONTENT_JUDGE_THINKING", DEFAULT_CONTENT_JUDGE_THINKING)
+    )
+    content_only_extra_globs = parse_csv_patterns(os.environ.get("REVIEW_CONTENT_ONLY_EXTRA_GLOBS"))
     incremental = parse_bool_env(os.environ.get("REVIEW_INCREMENTAL"), default=True)
     force_full = parse_bool_env(os.environ.get("REVIEW_FORCE_FULL"), default=False)
 
@@ -785,6 +1011,9 @@ def main() -> int:
             judge_model=judge_model,
             pass_thinking=pass_thinking,
             judge_thinking=judge_thinking,
+            content_judge_model=content_judge_model,
+            content_judge_thinking=content_judge_thinking,
+            content_only_extra_globs=content_only_extra_globs,
             incremental=incremental,
             force_full=force_full,
         )

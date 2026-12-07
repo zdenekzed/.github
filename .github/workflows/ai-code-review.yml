@@ -55,6 +55,21 @@ on:
         type: string
         required: false
         default: "HIGH"
+      content_judge_model:
+        description: "Judge model for docs/markdown-only PRs (set to 'none' to always use judge_model)"
+        type: string
+        required: false
+        default: "gemini-4-hydrogen"
+      content_judge_thinking_level:
+        description: "ThinkingLevel for the content-only judge step"
+        type: string
+        required: false
+        default: "MEDIUM"
+      content_only_extra_globs:
+        description: "Optional comma-separated repo-relative globs treated as content-only alongside *.md/*.txt"
+        type: string
+        required: false
+        default: ""
       incremental:
         description: "Review only PR files changed since the last complete bot review on synchronize events"
         type: boolean
@@ -196,6 +211,9 @@ jobs:
           REVIEW_JUDGE_MODEL: ${{ inputs.judge_model }}
           REVIEW_PASS_THINKING: ${{ inputs.pass_thinking_level }}
           REVIEW_JUDGE_THINKING: ${{ inputs.judge_thinking_level }}
+          REVIEW_CONTENT_JUDGE_MODEL: ${{ inputs.content_judge_model }}
+          REVIEW_CONTENT_JUDGE_THINKING: ${{ inputs.content_judge_thinking_level }}
+          REVIEW_CONTENT_ONLY_EXTRA_GLOBS: ${{ inputs.content_only_extra_globs }}
           REVIEW_INCREMENTAL: ${{ inputs.incremental }}
           REVIEW_FORCE_FULL: ${{ needs.gate.outputs.force_full }}
         run: |
