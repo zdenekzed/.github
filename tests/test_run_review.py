@@ -348,3 +348,177 @@ def test_judge_retries_once_on_transient_error(monkeypatch: pytest.MonkeyPatch, 
     assert len(findings) == 1
     assert findings[0]["file"] == "a.py"
     assert not [o for o in outcomes if o.incomplete]
+
+
+def test_is_content_only_and_extra_globs() -> None:
+    md_files = [{"filename": "docs/guide.md"}, {"filename": "notes/2026-12-06.txt"}]
+    assert run_review.is_content_only(md_files) is True
+    assert run_review.is_content_only([]) is False
+
+    with_state = [*md_files, {"filename": ".state/sync-state.json"}]
+    assert run_review.is_content_only(with_state) is False
+    assert run_review.is_content_only(with_state, extra_globs=(".state/sync-state.json",)) is True
+
+    with_code = [*md_files, {"filename": "src/app.py"}]
+    assert run_review.is_content_only(with_code, extra_globs=(".state/sync-state.json",)) is False
+
+    assert run_review.parse_csv_patterns(".state/sync-state.json, docs/*.json ") == (
+        ".state/sync-state.json",
+        "docs/*.json",
+    )
+
+
+def test_fatal_auth_billing_error_aborts_immediately_and_exits_nonzero(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    assert run_review.is_fatal_auth_or_billing_error(
+        RuntimeError("request failed (code 403): There are issues with your billing account")
+    ) is True
+    assert run_review.is_transient_error(
+        RuntimeError("request failed (code 403): There are issues with your billing account")
+    ) is False
+
+    calls = {"passes": 0, "posted": 0}
+
+    async def fake_run_turn(cfg: Any, prompt: str, collector: UsageCollector) -> tuple[str, Any]:
+        calls["passes"] += 1
+        raise RuntimeError(
+            "request failed (code 403): There are issues with your billing account, "
+            "please resolve / pay your outstanding balance"
+        )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(run_review, "_run_turn", fake_run_turn)
+    monkeypatch.setattr(
+        run_review,
+        "get_pull_request",
+        lambda _r, _n: {"head": {"sha": "a" * 40, "repo": {"full_name": "o/r"}}, "base": {"repo": {"full_name": "o/r"}}},
+    )
+    monkeypatch.setattr(
+        run_review,
+        "list_changed_files",
+        lambda _r, _n: [{"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y\n+z\n+w\n+q", "additions": 5, "deletions": 1}],
+    )
+    monkeypatch.setattr(run_review, "list_pull_request_reviews", lambda _r, _n: [])
+
+    def fake_post(_r: str, _n: int, _f: list[dict[str, Any]], body: str) -> int:
+        calls["posted"] += 1
+        assert "fatal auth/billing error" in body
+        assert "agy-reviewed-sha" not in body
+        return 0
+
+    monkeypatch.setattr(run_review, "post_review", fake_post)
+
+    rc = asyncio.run(run_review.review("o/r", 9, "example-proj"))
+    assert rc == 1
+    assert calls["passes"] == 1  # fail-fast after first 403, no wasted remaining passes
+    assert calls["posted"] == 1
+    art = (tmp_path / "review-cost.json").read_text(encoding="utf-8")
+    assert '"fatal_error"' in art
+
+
+def test_review_uses_content_judge_for_markdown_only_pr(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen_models: list[tuple[str, Any]] = []
+
+    async def fake_run_turn(cfg: Any, prompt: str, collector: UsageCollector) -> tuple[str, Any]:
+        seen_models.append((cfg.model.name, cfg.model.endpoint.options.thinking_level))
+        if cfg.model.name == run_review.DEFAULT_CONTENT_JUDGE_MODEL and cfg.model.endpoint.options.thinking_level is types.ThinkingLevel.MEDIUM:
+            return "", None
+        return "## VERIFIED CLEAN\n- docs/a.md:1-3 ok", None
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(run_review, "_run_turn", fake_run_turn)
+    monkeypatch.setattr(
+        run_review,
+        "get_pull_request",
+        lambda _r, _n: {"head": {"sha": "b" * 40, "repo": {"full_name": "o/r"}}, "base": {"repo": {"full_name": "o/r"}}},
+    )
+    monkeypatch.setattr(
+        run_review,
+        "list_changed_files",
+        lambda _r, _n: [
+            {"filename": "docs/a.md", "patch": "@@ -1 +1 @@\n-x\n+y\n+z\n+w\n+q", "additions": 5, "deletions": 1},
+            {"filename": ".state/sync-state.json", "patch": "@@ -1 +1 @@\n-1\n+2", "additions": 1, "deletions": 1},
+        ],
+    )
+    monkeypatch.setattr(run_review, "list_pull_request_reviews", lambda _r, _n: [])
+    monkeypatch.setattr(run_review, "post_review", lambda *_a: 0)
+
+    rc = asyncio.run(
+        run_review.review(
+            "o/r",
+            10,
+            "example-proj",
+            content_only_extra_globs=(".state/sync-state.json",),
+        )
+    )
+    assert rc == 0
+    assert seen_models[-1] == ("gemini-4-hydrogen", types.ThinkingLevel.MEDIUM)
+    art = (tmp_path / "review-cost.json").read_text(encoding="utf-8")
+    assert '"tier": "content_only"' in art
+    assert '"judge_reason": "content_only"' in art
+
+
+def test_passes_report_zero_suspects_strict_guardrails() -> None:
+    clean = "### p1\n## SUSPECTS\nNone.\n\n## VERIFIED CLEAN\n- src/a.py:10-14 checked guard\n"
+    assert run_review.passes_report_zero_suspects([clean, clean], expected_passes=2) is True
+    # Missing pass or incomplete pass -> False (force flagship judge)
+    assert run_review.passes_report_zero_suspects([clean], expected_passes=2) is False
+    assert (
+        run_review.passes_report_zero_suspects(
+            [clean, clean], expected_passes=2, incomplete_passes=["p2"]
+        )
+        is False
+    )
+    # Any suspect present -> False
+    with_suspect = "### p2\n## SUSPECTS\n- src/a.py:12 possible race\n\n## VERIFIED CLEAN\n- src/b.py:1-5 ok\n"
+    assert run_review.passes_report_zero_suspects([clean, with_suspect], expected_passes=2) is False
+    # Missing line citation in VERIFIED CLEAN -> False
+    uncited = "### p2\n## SUSPECTS\nNone.\n\n## VERIFIED CLEAN\nEverything looks fine.\n"
+    assert run_review.passes_report_zero_suspects([clean, uncited], expected_passes=2) is False
+
+
+def test_zero_suspects_fastpath_and_pr_intent_handoff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen_prompts: list[str] = []
+    seen_models: list[tuple[str, Any]] = []
+
+    async def fake_run_turn(cfg: Any, prompt: str, collector: UsageCollector) -> tuple[str, Any]:
+        seen_prompts.append(prompt)
+        seen_models.append((cfg.model.name, cfg.model.endpoint.options.thinking_level))
+        if prompt.startswith("PR title:") and "AUDIT REPORT:" in prompt:
+            return "", None
+        return "## SUSPECTS\nNone.\n\n## VERIFIED CLEAN\n- src/app.py:1-5 guard verified", None
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(run_review, "_run_turn", fake_run_turn)
+    monkeypatch.setattr(
+        run_review,
+        "get_pull_request",
+        lambda _r, _n: {
+            "title": "feat: add parser",
+            "body": "Handles UTF-8 input safely.",
+            "head": {"sha": "c" * 40, "repo": {"full_name": "o/r"}},
+            "base": {"repo": {"full_name": "o/r"}},
+        },
+    )
+    monkeypatch.setattr(
+        run_review,
+        "list_changed_files",
+        lambda _r, _n: [
+            {"filename": "src/app.py", "patch": "@@ -1 +1 @@\n-x\n+y\n+z\n+w\n+q", "additions": 5, "deletions": 1}
+        ],
+    )
+    monkeypatch.setattr(run_review, "list_pull_request_reviews", lambda _r, _n: [])
+    monkeypatch.setattr(run_review, "post_review", lambda *_a: 0)
+
+    rc = asyncio.run(run_review.review("o/r", 11, "example-proj"))
+    assert rc == 0
+    assert seen_models[-1] == ("gemini-4-hydrogen", types.ThinkingLevel.MEDIUM)
+    assert all("PR title: feat: add parser" in p for p in seen_prompts)
+    art = (tmp_path / "review-cost.json").read_text(encoding="utf-8")
+    assert '"tier": "code"' in art
+    assert '"judge_reason": "zero_suspects"' in art

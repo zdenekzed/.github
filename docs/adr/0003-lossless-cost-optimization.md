@@ -35,7 +35,12 @@ Keep the exact ADR-0002 models, thinking levels, and `max_tool_calls=80` budget 
 4. **Accurate accounting and transient resilience:**
    - Use an isolated `UsageCollector` per `Agent` session (absorbed into `StageStats`) and record cumulative usage in a `finally` block so failed turns and smaller passes are accounted accurately.
    - Bump `ModelOutputRetryConfig(max_retries=2)` and add one automatic retry on transient 5xx/429/timeout judge errors.
-   - Emit `scope` (`mode`, `base_sha`, `head_sha`, `files_reviewed`, `files_total`) into `review-cost.json` for direct before/after measurement.
+   - Emit `scope` (`mode`, `tier`, `base_sha`, `head_sha`, `files_reviewed`, `files_total`) into `review-cost.json` for direct before/after measurement.
+5. **Content-only judge tier, PR intent handoff, zero-suspects verification fast-path & fatal fail-fast (amendment 2026-12-06):**
+   - Pass the PR title and truncated description (`PR_BODY_MAX_CHARS=2000`) to both audit passes and judge so intent is explicit.
+   - When every changed file in a PR is plain docs/Markdown (`*.md`, `*.markdown`, `*.mdx`, `*.txt`, `*.rst`, plus optional per-repo `content_only_extra_globs`), route the judge step to `gemini-4-hydrogen` (`MEDIUM`) instead of `gemini-4-neon` (`HIGH`) — reducing docs/sync PR review cost by ~75% while preserving the independent GitHub gate.
+   - On code PRs where all 4 passes complete with empty `## SUSPECTS` and cited `path:line` entries in `## VERIFIED CLEAN`, route the verification judge to `gemini-4-hydrogen` (`MEDIUM`) (`scope.judge_reason: "zero_suspects"`). Any suspect, missing heading, uncited clean section, or incomplete pass forces the flagship `gemini-4-neon` (`HIGH`) judge.
+   - Abort remaining passes immediately and exit non-zero (`exit 1`) on fatal auth/billing errors (`HTTP 403`, outstanding balance, `PERMISSION_DENIED`) or when all audit passes fail, so a broken billing/IAM setup fails CI visibly instead of posting a green zero-finding check.
 
 ## Consequences
 
