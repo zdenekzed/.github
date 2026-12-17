@@ -80,6 +80,21 @@ on:
         type: boolean
         required: false
         default: true
+      skip_sync_chores:
+        description: "Skip automatic pull_request reviews on sync/export chores (e.g. chore(sync)*, chore(whatsapp-sync)*; /review still works)"
+        type: boolean
+        required: false
+        default: true
+      judge_max_tool_calls:
+        description: "Maximum tool calls allowed for the judge step (safety cap to prevent runaway loops)"
+        type: number
+        required: false
+        default: 45
+      adaptive_judge_thinking:
+        description: "Step down code judge thinking from HIGH to MEDIUM for small code diffs (<150 lines)"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -102,9 +117,11 @@ jobs:
           IS_PR_COMMENT: ${{ github.event.issue.pull_request != null }}
           IS_DRAFT: ${{ github.event.pull_request.draft == true }}
           SKIP_DRAFTS: ${{ inputs.skip_drafts }}
+          SKIP_SYNC_CHORES: ${{ inputs.skip_sync_chores }}
           COMMENT_BODY: ${{ github.event.comment.body }}
           ASSOCIATION: ${{ github.event.comment.author_association }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
@@ -121,6 +138,8 @@ jobs:
               reason="fork pull request (${HEAD_REPO:-unknown} -> ${BASE_REPO:-unknown}): no identity federation is available, so no review was posted"
             elif [ "$SKIP_DRAFTS" = "true" ] && [ "$IS_DRAFT" = "true" ]; then
               reason="pull request #$pr is a draft (mark Ready for review or comment /review to run)"
+            elif [ "$SKIP_SYNC_CHORES" = "true" ] && printf '%s' "$PR_TITLE" | grep -qE '^chore\((sync|whatsapp-sync|deps)\):'; then
+              reason="pull request #$pr title matches sync chore pattern '$PR_TITLE' (comment /review to run)"
             else
               run=true
             fi
@@ -216,6 +235,8 @@ jobs:
           REVIEW_CONTENT_ONLY_EXTRA_GLOBS: ${{ inputs.content_only_extra_globs }}
           REVIEW_INCREMENTAL: ${{ inputs.incremental }}
           REVIEW_FORCE_FULL: ${{ needs.gate.outputs.force_full }}
+          REVIEW_JUDGE_MAX_TOOL_CALLS: ${{ inputs.judge_max_tool_calls }}
+          REVIEW_ADAPTIVE_JUDGE_THINKING: ${{ inputs.adaptive_judge_thinking }}
         run: |
           "${RUNNER_TEMP}/agy-review-venv/bin/python" "${RUNNER_TEMP}/central-reviewer/scripts/run_review.py"
 

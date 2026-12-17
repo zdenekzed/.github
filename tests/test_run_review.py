@@ -103,6 +103,7 @@ def test_build_agent_config_sets_model_and_thinking(tmp_path: Path) -> None:
         hooks=[],
         thinking_level=types.ThinkingLevel.HIGH,
         max_output_tokens=45_000,
+        max_tool_calls=45,
     )
     assert isinstance(cfg.model, types.ModelTarget)
     assert cfg.model.name == "gemini-3.1-pro-preview"
@@ -111,9 +112,24 @@ def test_build_agent_config_sets_model_and_thinking(tmp_path: Path) -> None:
     assert cfg.model.endpoint.options.thinking_level is types.ThinkingLevel.HIGH
     assert cfg.budget_config is not None
     assert cfg.budget_config.max_output_tokens == 45_000
+    assert cfg.budget_config.max_tool_calls == 45
     assert cfg.retry_config is not None
     assert cfg.retry_config.model_output_retry is not None
     assert cfg.retry_config.model_output_retry.max_retries == 2
+
+
+def test_build_agent_config_default_max_tool_calls(tmp_path: Path) -> None:
+    cfg = run_review.build_agent_config(
+        project="example-proj",
+        location="global",
+        workspace=str(tmp_path),
+        model_name="gemini-4-hydrogen",
+        instructions="pass",
+        patches={},
+        hooks=[],
+    )
+    assert cfg.budget_config is not None
+    assert cfg.budget_config.max_tool_calls == 80
 
 
 def test_format_model_label() -> None:
@@ -522,3 +538,116 @@ def test_zero_suspects_fastpath_and_pr_intent_handoff(
     art = (tmp_path / "review-cost.json").read_text(encoding="utf-8")
     assert '"tier": "code"' in art
     assert '"judge_reason": "zero_suspects"' in art
+
+
+def test_adaptive_judge_thinking_steps_down_on_small_code_diff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen_models: list[tuple[str, Any]] = []
+    posted_reviews: list[dict[str, Any]] = []
+
+    async def fake_run_turn(cfg: Any, prompt: str, collector: UsageCollector) -> tuple[str, Any]:
+        seen_models.append((cfg.model.name, cfg.model.endpoint.options.thinking_level))
+        if prompt.startswith("PR title:") and "AUDIT REPORT:" in prompt:
+            return "## FINDINGS\n- src/app.py:5: Minor style issue", None
+        # Return a suspect so zero_suspects does not trigger
+        return "## SUSPECTS\n- src/app.py:5 suspicious variable\n\n## VERIFIED CLEAN\n- src/app.py:1-4 ok", None
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(run_review, "_run_turn", fake_run_turn)
+    monkeypatch.setattr(
+        run_review,
+        "get_pull_request",
+        lambda _r, _n: {
+            "title": "fix(core): tiny fix",
+            "body": "Fixes null pointer.",
+            "head": {"sha": "d" * 40, "repo": {"full_name": "o/r"}},
+            "base": {"repo": {"full_name": "o/r"}},
+        },
+    )
+    # 20 lines of changes < 150
+    patch = "\n".join(f"+line {i}" for i in range(20))
+    monkeypatch.setattr(
+        run_review,
+        "list_changed_files",
+        lambda _r, _n: [
+            {"filename": "src/app.py", "patch": patch, "additions": 20, "deletions": 0, "changes": 20}
+        ],
+    )
+    monkeypatch.setattr(run_review, "list_pull_request_reviews", lambda _r, _n: [])
+    monkeypatch.setattr(
+        run_review,
+        "post_review",
+        lambda _r, _n, _findings, body: posted_reviews.append({"body": body, "findings": _findings}) or 0,
+    )
+
+    rc = asyncio.run(run_review.review("o/r", 12, "example-proj"))
+    assert rc == 0
+    # Flagship judge model gemini-4-neon stepped down to MEDIUM thinking
+    assert seen_models[-1] == ("gemini-4-neon", types.ThinkingLevel.MEDIUM)
+    art = (tmp_path / "review-cost.json").read_text(encoding="utf-8")
+    assert '"tier": "code"' in art
+    assert '"judge_reason": "code"' in art
+    assert '"adaptive_thinking": true' in art
+    assert "adaptive code judge thinking: MEDIUM" in posted_reviews[0]["body"]
+
+
+def test_adaptive_judge_thinking_retains_high_on_large_diff_or_when_disabled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen_models: list[tuple[str, Any]] = []
+
+    async def fake_run_turn(cfg: Any, prompt: str, collector: UsageCollector) -> tuple[str, Any]:
+        seen_models.append((cfg.model.name, cfg.model.endpoint.options.thinking_level))
+        if prompt.startswith("PR title:") and "AUDIT REPORT:" in prompt:
+            return "", None
+        return "## SUSPECTS\n- src/app.py:10 bug\n\n## VERIFIED CLEAN\n- src/app.py:1-9 ok", None
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(run_review, "_run_turn", fake_run_turn)
+    monkeypatch.setattr(
+        run_review,
+        "get_pull_request",
+        lambda _r, _n: {
+            "title": "feat: big refactor",
+            "body": "Big change.",
+            "head": {"sha": "e" * 40, "repo": {"full_name": "o/r"}},
+            "base": {"repo": {"full_name": "o/r"}},
+        },
+    )
+    # 200 lines >= 150
+    patch = "\n".join(f"+line {i}" for i in range(200))
+    monkeypatch.setattr(
+        run_review,
+        "list_changed_files",
+        lambda _r, _n: [
+            {"filename": "src/app.py", "patch": patch, "additions": 200, "deletions": 0, "changes": 200}
+        ],
+    )
+    monkeypatch.setattr(run_review, "list_pull_request_reviews", lambda _r, _n: [])
+    monkeypatch.setattr(run_review, "post_review", lambda *_a: 0)
+
+    # 1. Large diff retains HIGH thinking
+    rc = asyncio.run(run_review.review("o/r", 13, "example-proj"))
+    assert rc == 0
+    assert seen_models[-1] == ("gemini-4-neon", types.ThinkingLevel.HIGH)
+    art = (tmp_path / "review-cost.json").read_text(encoding="utf-8")
+    assert '"adaptive_thinking": false' in art
+
+    # 2. Small diff with adaptive_judge_thinking=False also retains HIGH thinking
+    seen_models.clear()
+    small_patch = "\n".join(f"+line {i}" for i in range(20))
+    monkeypatch.setattr(
+        run_review,
+        "list_changed_files",
+        lambda _r, _n: [
+            {"filename": "src/app.py", "patch": small_patch, "additions": 20, "deletions": 0, "changes": 20}
+        ],
+    )
+    rc_disabled = asyncio.run(
+        run_review.review("o/r", 14, "example-proj", adaptive_judge_thinking=False)
+    )
+    assert rc_disabled == 0
+    assert seen_models[-1] == ("gemini-4-neon", types.ThinkingLevel.HIGH)
+    art_disabled = (tmp_path / "review-cost.json").read_text(encoding="utf-8")
+    assert '"adaptive_thinking": false' in art_disabled

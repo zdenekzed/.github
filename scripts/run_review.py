@@ -66,6 +66,8 @@ DEFAULT_PASS_THINKING = "LOW"
 DEFAULT_JUDGE_THINKING = "HIGH"
 DEFAULT_CONTENT_JUDGE_MODEL = "gemini-4-hydrogen"
 DEFAULT_CONTENT_JUDGE_THINKING = "MEDIUM"
+DEFAULT_JUDGE_MAX_TOOL_CALLS = 45
+SMALL_CODE_DIFF_MAX_LINES = 150
 
 CONTENT_ONLY_EXTENSIONS = frozenset({".md", ".markdown", ".mdx", ".txt", ".rst"})
 
@@ -518,6 +520,7 @@ def build_agent_config(
     hooks: list[Any],
     thinking_level: types.ThinkingLevel | None = None,
     max_output_tokens: int = 30_000,
+    max_tool_calls: int = 80,
 ) -> LocalAgentConfig:
     """Build a read-only LocalAgentConfig targeting a specific Vertex model and thinking level."""
     options = (
@@ -553,7 +556,7 @@ def build_agent_config(
         budget_config=types.BudgetConfig(
             max_input_tokens=900_000,
             max_output_tokens=max_output_tokens,
-            max_tool_calls=80,
+            max_tool_calls=max_tool_calls,
         ),
         retry_config=types.RetryConfig(
             model_output_retry=types.ModelOutputRetryConfig(max_retries=2)
@@ -650,6 +653,7 @@ async def run_two_tier_passes(
     pr_intent: str = "",
     passes: Sequence[tuple[str, str]] = CONTRACT_PASSES,
     judge_retry_delay_s: float = 5.0,
+    judge_max_tool_calls: int = DEFAULT_JUDGE_MAX_TOOL_CALLS,
 ) -> tuple[list[dict[str, Any]], list[RunOutcome]]:
     """Run audit passes on pass_model and the ruling judge on judge_model."""
     reports: list[str] = []
@@ -742,6 +746,7 @@ async def run_two_tier_passes(
                 hooks=collector.hooks(),
                 thinking_level=active_judge_thinking,
                 max_output_tokens=45_000,
+                max_tool_calls=judge_max_tool_calls,
             )
             try:
                 text, stop = await _run_turn(cfg, joined, collector)
@@ -778,6 +783,9 @@ async def review(
     content_only_extra_globs: Sequence[str] = (),
     incremental: bool = True,
     force_full: bool = False,
+    adaptive_judge_thinking: bool = True,
+    small_code_diff_max_lines: int = SMALL_CODE_DIFF_MAX_LINES,
+    judge_max_tool_calls: int = DEFAULT_JUDGE_MAX_TOOL_CALLS,
 ) -> int:
     """Review one pull request and publish findings plus cost artifact."""
     pr = get_pull_request(repo, number)
@@ -812,6 +820,22 @@ async def review(
     review_tier = "content_only" if content_only else "code"
     effective_judge_model = content_judge_model if content_only and content_judge_model else judge_model
     effective_judge_thinking = content_judge_thinking if content_only else judge_thinking
+
+    adaptive_thinking_applied = False
+    adaptive_lines_count = 0
+    if not content_only and adaptive_judge_thinking and effective_judge_thinking is types.ThinkingLevel.HIGH:
+        code_files = [f for f in files if not is_content_only([f], content_only_extra_globs)]
+        adaptive_lines_count = sum(
+            int(f.get("changes") or len((f.get("patch") or "").splitlines()))
+            for f in code_files
+        )
+        if adaptive_lines_count < small_code_diff_max_lines:
+            effective_judge_thinking = types.ThinkingLevel.MEDIUM
+            adaptive_thinking_applied = True
+            print(
+                f"[judge] small code diff ({adaptive_lines_count} lines < {small_code_diff_max_lines}) "
+                "— adaptively stepping down judge thinking to MEDIUM"
+            )
 
     patches = {f["filename"]: f["patch"] for f in files if f.get("patch")}
     listing = "\n".join(format_file_line(f) for f in files)
@@ -852,6 +876,7 @@ async def review(
         zero_suspects_judge_model=None if content_only else content_judge_model,
         zero_suspects_judge_thinking=None if content_only else content_judge_thinking,
         pr_intent=pr_intent,
+        judge_max_tool_calls=judge_max_tool_calls,
     )
     actual_judge_model = judge_stats.model_used or effective_judge_model
     actual_judge_thinking = (
@@ -913,6 +938,10 @@ async def review(
         meta_notes.append("content-only tier (docs/markdown judge)")
     elif judge_stats.zero_suspects_fastpath:
         meta_notes.append("zero-suspects verification judge (all 4 passes reported no suspects)")
+    elif adaptive_thinking_applied:
+        meta_notes.append(
+            f"adaptive code judge thinking: MEDIUM ({adaptive_lines_count} changed lines < {small_code_diff_max_lines})"
+        )
     if meta_notes:
         body += "\n\n*Scope: " + " · ".join(meta_notes) + ".*"
     # Only record the reviewed SHA marker when all stages completed cleanly, so
@@ -940,6 +969,7 @@ async def review(
         "head_sha": scope.head_sha,
         "files_reviewed": len(files),
         "files_total": scope.total_pr_files,
+        "adaptive_thinking": adaptive_thinking_applied,
     }
     artifact["stages"] = {
         "passes": {
@@ -1000,6 +1030,12 @@ def main() -> int:
     content_only_extra_globs = parse_csv_patterns(os.environ.get("REVIEW_CONTENT_ONLY_EXTRA_GLOBS"))
     incremental = parse_bool_env(os.environ.get("REVIEW_INCREMENTAL"), default=True)
     force_full = parse_bool_env(os.environ.get("REVIEW_FORCE_FULL"), default=False)
+    raw_adaptive = os.environ.get("REVIEW_ADAPTIVE_JUDGE_THINKING")
+    adaptive_judge_thinking = parse_bool_env(raw_adaptive, default=True) if raw_adaptive is not None else True
+    judge_max_tool_calls = int(
+        os.environ.get("REVIEW_JUDGE_MAX_TOOL_CALLS", str(DEFAULT_JUDGE_MAX_TOOL_CALLS)).strip()
+        or DEFAULT_JUDGE_MAX_TOOL_CALLS
+    )
 
     return asyncio.run(
         review(
@@ -1016,6 +1052,8 @@ def main() -> int:
             content_only_extra_globs=content_only_extra_globs,
             incremental=incremental,
             force_full=force_full,
+            adaptive_judge_thinking=adaptive_judge_thinking,
+            judge_max_tool_calls=judge_max_tool_calls,
         )
     )
 
