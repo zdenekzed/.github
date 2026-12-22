@@ -651,3 +651,44 @@ def test_adaptive_judge_thinking_retains_high_on_large_diff_or_when_disabled(
     assert seen_models[-1] == ("gemini-4-neon", types.ThinkingLevel.HIGH)
     art_disabled = (tmp_path / "review-cost.json").read_text(encoding="utf-8")
     assert '"adaptive_thinking": false' in art_disabled
+
+
+def test_content_only_caps_pass_tool_calls_and_narrows_instructions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen_pass_configs: list[tuple[int, str]] = []
+
+    async def fake_run_turn(cfg: Any, prompt: str, collector: UsageCollector) -> tuple[str, Any]:
+        if not (prompt.startswith("PR title:") and "AUDIT REPORT:" in prompt):
+            assert cfg.budget_config is not None
+            seen_pass_configs.append((cfg.budget_config.max_tool_calls, cfg.system_instructions))
+        return "## SUSPECTS\nNone.\n\n## VERIFIED CLEAN\n- docs/a.md:1-2 ok", None
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(run_review, "_run_turn", fake_run_turn)
+    monkeypatch.setattr(
+        run_review,
+        "get_pull_request",
+        lambda _r, _n: {
+            "title": "docs: update guide",
+            "body": "Docs only.",
+            "head": {"sha": "f" * 40, "repo": {"full_name": "o/r"}},
+            "base": {"repo": {"full_name": "o/r"}},
+        },
+    )
+    monkeypatch.setattr(
+        run_review,
+        "list_changed_files",
+        lambda _r, _n: [
+            {"filename": "docs/a.md", "patch": "+# Title", "additions": 1, "deletions": 0, "changes": 1}
+        ],
+    )
+    monkeypatch.setattr(run_review, "list_pull_request_reviews", lambda _r, _n: [])
+    monkeypatch.setattr(run_review, "post_review", lambda *_a: 0)
+
+    rc = asyncio.run(run_review.review("o/r", 15, "example-proj"))
+    assert rc == 0
+    assert len(seen_pass_configs) == len(run_review.CONTRACT_PASSES)
+    for max_tc, instr in seen_pass_configs:
+        assert max_tc == run_review.DEFAULT_CONTENT_PASS_MAX_TOOL_CALLS
+        assert "CONTENT-ONLY SCOPE" in instr

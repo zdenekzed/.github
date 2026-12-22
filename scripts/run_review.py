@@ -67,6 +67,7 @@ DEFAULT_JUDGE_THINKING = "HIGH"
 DEFAULT_CONTENT_JUDGE_MODEL = "gemini-4-hydrogen"
 DEFAULT_CONTENT_JUDGE_THINKING = "MEDIUM"
 DEFAULT_JUDGE_MAX_TOOL_CALLS = 45
+DEFAULT_CONTENT_PASS_MAX_TOOL_CALLS = 16
 SMALL_CODE_DIFF_MAX_LINES = 150
 
 CONTENT_ONLY_EXTENSIONS = frozenset({".md", ".markdown", ".mdx", ".txt", ".rst"})
@@ -148,6 +149,14 @@ VERIFICATION EFFICIENCY (preserve 100% recall, avoid redundant reads):
 """
 
 EVIDENCE_PASS_INSTRUCTIONS = PASS_INSTRUCTIONS + PASS_EVIDENCE_ADDENDUM
+CONTENT_ONLY_PASS_ADDENDUM = """
+
+CONTENT-ONLY SCOPE (docs, markdown, config):
+- All changed files are documentation/config/content with no executable code.
+- Restrict tool calls strictly to the changed files and directly referenced
+  links, indices, or schemas; do not run broad repository-wide searches or
+  read unrelated files.
+"""
 EVIDENCE_JUDGE_INSTRUCTIONS = JUDGE_INSTRUCTIONS + JUDGE_EVIDENCE_ADDENDUM
 
 
@@ -654,6 +663,8 @@ async def run_two_tier_passes(
     passes: Sequence[tuple[str, str]] = CONTRACT_PASSES,
     judge_retry_delay_s: float = 5.0,
     judge_max_tool_calls: int = DEFAULT_JUDGE_MAX_TOOL_CALLS,
+    pass_max_tool_calls: int = 80,
+    pass_instructions: str = EVIDENCE_PASS_INSTRUCTIONS,
 ) -> tuple[list[dict[str, Any]], list[RunOutcome]]:
     """Run audit passes on pass_model and the ruling judge on judge_model."""
     reports: list[str] = []
@@ -672,11 +683,12 @@ async def run_two_tier_passes(
             location=location,
             workspace=workspace,
             model_name=pass_model,
-            instructions=EVIDENCE_PASS_INSTRUCTIONS,
+            instructions=pass_instructions,
             patches=patches,
             hooks=collector.hooks(),
             thinking_level=pass_thinking,
             max_output_tokens=35_000,
+            max_tool_calls=pass_max_tool_calls,
         )
         prompt = f"{subject}:\n{listing}{intent_block}\nYOUR AUDIT QUESTION:\n{question}\n"
         try:
@@ -786,6 +798,7 @@ async def review(
     adaptive_judge_thinking: bool = True,
     small_code_diff_max_lines: int = SMALL_CODE_DIFF_MAX_LINES,
     judge_max_tool_calls: int = DEFAULT_JUDGE_MAX_TOOL_CALLS,
+    content_pass_max_tool_calls: int = DEFAULT_CONTENT_PASS_MAX_TOOL_CALLS,
 ) -> int:
     """Review one pull request and publish findings plus cost artifact."""
     pr = get_pull_request(repo, number)
@@ -877,6 +890,12 @@ async def review(
         zero_suspects_judge_thinking=None if content_only else content_judge_thinking,
         pr_intent=pr_intent,
         judge_max_tool_calls=judge_max_tool_calls,
+        pass_max_tool_calls=content_pass_max_tool_calls if content_only else 80,
+        pass_instructions=(
+            EVIDENCE_PASS_INSTRUCTIONS + CONTENT_ONLY_PASS_ADDENDUM
+            if content_only
+            else EVIDENCE_PASS_INSTRUCTIONS
+        ),
     )
     actual_judge_model = judge_stats.model_used or effective_judge_model
     actual_judge_thinking = (
@@ -1036,6 +1055,13 @@ def main() -> int:
         os.environ.get("REVIEW_JUDGE_MAX_TOOL_CALLS", str(DEFAULT_JUDGE_MAX_TOOL_CALLS)).strip()
         or DEFAULT_JUDGE_MAX_TOOL_CALLS
     )
+    content_pass_max_tool_calls = int(
+        os.environ.get(
+            "REVIEW_CONTENT_PASS_MAX_TOOL_CALLS",
+            str(DEFAULT_CONTENT_PASS_MAX_TOOL_CALLS),
+        ).strip()
+        or DEFAULT_CONTENT_PASS_MAX_TOOL_CALLS
+    )
 
     return asyncio.run(
         review(
@@ -1054,6 +1080,7 @@ def main() -> int:
             force_full=force_full,
             adaptive_judge_thinking=adaptive_judge_thinking,
             judge_max_tool_calls=judge_max_tool_calls,
+            content_pass_max_tool_calls=content_pass_max_tool_calls,
         )
     )
 

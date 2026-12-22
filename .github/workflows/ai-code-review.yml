@@ -95,6 +95,11 @@ on:
         type: boolean
         required: false
         default: true
+      content_pass_max_tool_calls:
+        description: "Maximum tool calls per audit pass for content-only PRs (prevents broad repo exploration)"
+        type: number
+        required: false
+        default: 16
 
 permissions:
   contents: read
@@ -138,7 +143,7 @@ jobs:
               reason="fork pull request (${HEAD_REPO:-unknown} -> ${BASE_REPO:-unknown}): no identity federation is available, so no review was posted"
             elif [ "$SKIP_DRAFTS" = "true" ] && [ "$IS_DRAFT" = "true" ]; then
               reason="pull request #$pr is a draft (mark Ready for review or comment /review to run)"
-            elif [ "$SKIP_SYNC_CHORES" = "true" ] && printf '%s' "$PR_TITLE" | grep -qE '^chore\((sync|whatsapp-sync|deps)\):'; then
+            elif [ "$SKIP_SYNC_CHORES" = "true" ] && printf '%s' "$PR_TITLE" | grep -qiE '^chore\((sync|whatsapp-sync|deps)\):|^chore\(vault\):.*whatsapp[- ]sync'; then
               reason="pull request #$pr title matches sync chore pattern '$PR_TITLE' (comment /review to run)"
             else
               run=true
@@ -236,6 +241,7 @@ jobs:
           REVIEW_INCREMENTAL: ${{ inputs.incremental }}
           REVIEW_FORCE_FULL: ${{ needs.gate.outputs.force_full }}
           REVIEW_JUDGE_MAX_TOOL_CALLS: ${{ inputs.judge_max_tool_calls }}
+          REVIEW_CONTENT_PASS_MAX_TOOL_CALLS: ${{ inputs.content_pass_max_tool_calls }}
           REVIEW_ADAPTIVE_JUDGE_THINKING: ${{ inputs.adaptive_judge_thinking }}
         run: |
           "${RUNNER_TEMP}/agy-review-venv/bin/python" "${RUNNER_TEMP}/central-reviewer/scripts/run_review.py"
